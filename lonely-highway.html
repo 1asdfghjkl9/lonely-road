@@ -1,4 +1,5 @@
 <!doctype html>
+/* ==== LONELY-ROAD MODELING OVERHAUL v2 (idempotent) ==== */
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
@@ -579,6 +580,9 @@ function mulberry32(a){
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.15;
+  /* 建模/画质大改 v2：启用柔和阴影 */
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(62, window.innerWidth/window.innerHeight, 0.1, 900);
@@ -597,8 +601,70 @@ function mulberry32(a){
   scene.add(hemi);
   const sun = new THREE.DirectionalLight(0xfff2dd, 1.05);
   sun.position.set(-60, 90, 40);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(2048, 2048);
+  sun.shadow.camera.near = 10;
+  sun.shadow.camera.far = 420;
+  sun.shadow.camera.left = -90;
+  sun.shadow.camera.right = 90;
+  sun.shadow.camera.top = 90;
+  sun.shadow.camera.bottom = -90;
+  sun.shadow.bias = -0.0004;
+  sun.shadow.normalBias = 0.02;
   scene.add(sun);
+  scene.add(sun.target);
   scene.add(new THREE.AmbientLight(0x334055, 0.35));
+
+  /* ===== 建模/贴图大改 v2：程序化纹理 ===== */
+  function makeAsphaltTexture(){
+    const c = document.createElement('canvas');
+    c.width = c.height = 256;
+    const g = c.getContext('2d');
+    g.fillStyle = '#232529';
+    g.fillRect(0, 0, 256, 256);
+    for (let i = 0; i < 2200; i++){
+      const x = Math.random() * 256, y = Math.random() * 256;
+      const s = Math.random() * 2.5 + 0.4;
+      const v = Math.random();
+      g.fillStyle = v > 0.5 ? 'rgba(255,255,255,' + (0.02 + v * 0.05) + ')' : 'rgba(0,0,0,' + (0.03 + v * 0.08) + ')';
+      g.fillRect(x, y, s, s);
+    }
+    g.strokeStyle = 'rgba(0,0,0,0.25)';
+    g.lineWidth = 0.6;
+    for (let i = 0; i < 14; i++){
+      g.beginPath();
+      let x = Math.random() * 256, y = Math.random() * 256;
+      g.moveTo(x, y);
+      for (let j = 0; j < 6; j++){ x += (Math.random() - 0.5) * 40; y += (Math.random() - 0.5) * 40; g.lineTo(x, y); }
+      g.stroke();
+    }
+    const t = new THREE.CanvasTexture(c);
+    t.wrapS = THREE.RepeatWrapping;
+    t.wrapT = THREE.RepeatWrapping;
+    t.colorSpace = THREE.SRGBColorSpace;
+    t.anisotropy = 4;
+    return t;
+  }
+  function makeGroundTexture(){
+    const c = document.createElement('canvas');
+    c.width = c.height = 256;
+    const g = c.getContext('2d');
+    g.fillStyle = '#0b0d10';
+    g.fillRect(0, 0, 256, 256);
+    for (let i = 0; i < 1600; i++){
+      const x = Math.random() * 256, y = Math.random() * 256;
+      const s = Math.random() * 2 + 0.4;
+      g.fillStyle = 'rgba(255,255,255,' + (0.01 + Math.random() * 0.05) + ')';
+      g.fillRect(x, y, s, s);
+    }
+    const t = new THREE.CanvasTexture(c);
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.repeat.set(60, 60);
+    t.colorSpace = THREE.SRGBColorSpace;
+    return t;
+  }
+  const asphaltTex = makeAsphaltTexture();
+  const groundTex = makeGroundTexture();
 
   // 车头灯（第二关夜景）
   const headL = new THREE.SpotLight(0xfff0cc, 0, 90, 0.62, 0.72, 1.1);
@@ -921,10 +987,11 @@ function mulberry32(a){
     geo.computeBoundingSphere();
 
     const mat = new THREE.MeshStandardMaterial({
-      color: 0x1c1e22, roughness: 0.96, metalness: 0.02
+      map: asphaltTex, color: 0xffffff, roughness: 0.96, metalness: 0.02
     });
     const mesh = new THREE.Mesh(geo, mat);
     mesh.frustumCulled = false;
+    mesh.receiveShadow = true;
     group.add(mesh);
 
     // 物理三角网：比视觉路面更宽（左右各多 colliderExtra 米）。
@@ -1000,6 +1067,41 @@ function mulberry32(a){
       m.frustumCulled = false;
       group.add(m);
     }
+  }
+
+  // 路边树木（实例化，建模大改 v2）
+  function buildTrees(pd, group, spacingM){
+    const step = Math.max(3, Math.round(spacingM / CONFIG.track.sample));
+    const spots = [];
+    for (let i = 8; i < pd.pts.length - 8; i += step){
+      const p = pd.pts[i], r = pd.rights[i];
+      const side = (i % (step * 2) === 0) ? -1 : 1;
+      spots.push({ p, r, side });
+    }
+    if (!spots.length) return;
+    const trunkGeo = new THREE.CylinderGeometry(0.18, 0.28, 2.4, 6);
+    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x2a231c, roughness: 0.95, metalness: 0.02 });
+    const foliageGeo = new THREE.ConeGeometry(1.6, 4.2, 7);
+    const foliageMat = new THREE.MeshStandardMaterial({ color: 0x1e3a22, roughness: 0.9, metalness: 0.02 });
+    const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, spots.length);
+    const foliages = new THREE.InstancedMesh(foliageGeo, foliageMat, spots.length);
+    const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    spots.forEach((s, k)=>{
+      const off = s.side * (CONFIG.track.halfWidth + 6 + Math.random() * 8);
+      const bx = s.p.x + s.r.x * off;
+      const bz = s.p.z + s.r.z * off;
+      const sc = 0.7 + Math.random() * 0.9;
+      m.compose(new THREE.Vector3(bx, s.p.y + 1.2, bz), q, new THREE.Vector3(sc, sc, sc));
+      trunks.setMatrixAt(k, m);
+      m.compose(new THREE.Vector3(bx, s.p.y + 2.4 + 2.1 * sc, bz), q, new THREE.Vector3(sc, sc, sc));
+      foliages.setMatrixAt(k, m);
+    });
+    trunks.instanceMatrix.needsUpdate = true;
+    foliages.instanceMatrix.needsUpdate = true;
+    trunks.castShadow = true;
+    foliages.castShadow = true;
+    group.add(trunks, foliages);
   }
 
   // 路灯（实例化）
@@ -1096,6 +1198,7 @@ function mulberry32(a){
       g.add(l);
     }
 
+    g.traverse(o => { if (o.isMesh) o.castShadow = true; });
     return { group:g, wheels };
   }
 
@@ -1158,6 +1261,7 @@ function mulberry32(a){
     buildDashes(pd, trackGroup);
     buildEdgeLines(pd, CONFIG.track.halfWidth, trackGroup);
     buildLamps(pd, trackGroup, 55);
+    buildTrees(pd, trackGroup, 16);
     track = {
       pd,
       group: trackGroup,
@@ -2793,10 +2897,11 @@ function mulberry32(a){
 
     // 地面
     const groundGeo = new THREE.PlaneGeometry(600, 600);
-    const groundMat = new THREE.MeshStandardMaterial({ color:0x0a0c10, roughness:1 });
+    const groundMat = new THREE.MeshStandardMaterial({ map: groundTex, color:0xffffff, roughness:1 });
     const ground = new THREE.Mesh(groundGeo, groundMat);
     ground.rotation.x = -Math.PI/2;
     ground.position.y = -0.02;
+    ground.receiveShadow = true;
     endScene.add(ground);
 
     // 一条笔直的公路
@@ -3059,6 +3164,9 @@ function mulberry32(a){
       const r = chassisBody.rotation();
       carVisual.group.position.set(t.x, t.y, t.z);
       carVisual.group.quaternion.set(r.x, r.y, r.z, r.w);
+      sun.position.set(t.x - 60, 90, t.z + 40);
+      sun.target.position.set(t.x, 0, t.z);
+      sun.target.updateMatrixWorld();
       // 轮子转向/滚动
       const v = chassisBody.linvel();
       const spd = Math.hypot(v.x, v.y, v.z);
